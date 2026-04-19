@@ -68,6 +68,7 @@ Usage:
 
 import json
 import logging
+from datetime import datetime, timezone
 
 from hermes_constants import get_hermes_home, display_hermes_home
 import os
@@ -86,6 +87,7 @@ logger = logging.getLogger(__name__)
 # skills all coexist here without polluting the git repo.
 HERMES_HOME = get_hermes_home()
 SKILLS_DIR = HERMES_HOME / "skills"
+SKILLS_USAGE_FILENAME = ".hermes-skills.json"
 
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
@@ -102,6 +104,95 @@ _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EXCLUDED_SKILL_DIRS = frozenset((".git", ".github", ".hub"))
 _REMOTE_ENV_BACKENDS = frozenset({"docker", "singularity", "modal", "ssh", "daytona"})
 _secret_capture_callback = None
+
+
+def _skills_usage_path() -> Path:
+    """Return the on-disk usage metadata file for local skills."""
+    return SKILLS_DIR / SKILLS_USAGE_FILENAME
+
+
+def _normalize_skill_usage(raw: Any) -> Dict[str, Any]:
+    """Normalize persisted usage metadata for a single skill."""
+    if not isinstance(raw, dict):
+        return {"use_count": 0, "last_used_at": None}
+
+    try:
+        use_count = int(raw.get("use_count", 0))
+    except (TypeError, ValueError):
+        use_count = 0
+
+    last_used_at = raw.get("last_used_at")
+    if not isinstance(last_used_at, str) or not last_used_at.strip():
+        last_used_at = None
+
+    return {
+        "use_count": max(0, use_count),
+        "last_used_at": last_used_at,
+    }
+
+
+def _load_skills_usage_index() -> Dict[str, Dict[str, Any]]:
+    """Load skill usage metadata from disk, tolerating corruption."""
+    usage_path = _skills_usage_path()
+    if not usage_path.exists():
+        return {}
+
+    try:
+        raw = json.loads(usage_path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("Failed to read skills usage metadata at %s", usage_path, exc_info=True)
+        return {}
+
+    if not isinstance(raw, dict):
+        return {}
+
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        normalized[name] = _normalize_skill_usage(value)
+    return normalized
+
+
+def _save_skills_usage_index(index: Dict[str, Dict[str, Any]]) -> None:
+    """Persist skill usage metadata atomically."""
+    usage_path = _skills_usage_path()
+    usage_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = usage_path.with_suffix(f"{usage_path.suffix}.tmp")
+    serialized = json.dumps(index, ensure_ascii=False, indent=2, sort_keys=True)
+    temp_path.write_text(serialized, encoding="utf-8")
+    temp_path.replace(usage_path)
+
+
+def _get_skill_usage(name: str, index: Dict[str, Dict[str, Any]] | None = None) -> Dict[str, Any]:
+    """Return normalized usage metadata for a skill."""
+    usage_index = index if index is not None else _load_skills_usage_index()
+    return _normalize_skill_usage(usage_index.get(name))
+
+
+def _record_skill_usage(name: str) -> Dict[str, Any]:
+    """Increment usage stats for a skill and return the updated metadata."""
+    usage_index = _load_skills_usage_index()
+    usage = _get_skill_usage(name, usage_index)
+    usage["use_count"] += 1
+    usage["last_used_at"] = (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    usage_index[name] = usage
+    _save_skills_usage_index(usage_index)
+    return usage
+
+
+def _record_skill_usage_safe(name: str) -> Dict[str, Any]:
+    """Best-effort usage tracking that never breaks skill loading."""
+    try:
+        return _record_skill_usage(name)
+    except Exception:
+        logger.debug("Failed to persist usage metadata for skill %s", name, exc_info=True)
+        return _get_skill_usage(name)
 
 
 def load_env() -> Dict[str, str]:
@@ -539,6 +630,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
 
     skills = []
     seen_names: set = set()
+    usage_index = _load_skills_usage_index()
 
     # Load disabled set once (not per-skill)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
@@ -587,6 +679,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                     "name": name,
                     "description": description,
                     "category": category,
+                    "usage": _get_skill_usage(name, usage_index),
                 })
 
             except (UnicodeDecodeError, PermissionError) as e:
@@ -788,6 +881,8 @@ def _serve_plugin_skill(
     except Exception:
         banner = ""
 
+    usage = _record_skill_usage_safe(f"{namespace}:{bare}")
+
     return json.dumps(
         {
             "success": True,
@@ -796,6 +891,7 @@ def _serve_plugin_skill(
             "description": description,
             "linked_files": None,
             "readiness_status": SkillReadinessStatus.AVAILABLE.value,
+            "usage": usage,
         },
         ensure_ascii=False,
     )
@@ -1255,6 +1351,12 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
                     exc_info=True,
                 )
 
+        usage = (
+            _record_skill_usage_safe(skill_name)
+            if file_path is None
+            else _get_skill_usage(skill_name)
+        )
+
         result = {
             "success": True,
             "name": skill_name,
@@ -1278,6 +1380,7 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
             "readiness_status": SkillReadinessStatus.SETUP_NEEDED.value
             if setup_needed
             else SkillReadinessStatus.AVAILABLE.value,
+            "usage": usage,
         }
 
         setup_help = next((e["help"] for e in required_env_vars if e.get("help")), None)

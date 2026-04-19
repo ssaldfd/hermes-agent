@@ -278,6 +278,8 @@ class TestSkillsList:
             raw = skills_list()
         result = json.loads(raw)
         assert result["count"] == 2
+        assert all(skill["usage"]["use_count"] == 0 for skill in result["skills"])
+        assert all(skill["usage"]["last_used_at"] is None for skill in result["skills"])
 
     def test_category_filter(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
@@ -287,6 +289,17 @@ class TestSkillsList:
         result = json.loads(raw)
         assert result["count"] == 1
         assert result["skills"][0]["name"] == "skill-a"
+
+    def test_lists_skills_include_usage_stats_when_available(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "alpha")
+            skill_view("alpha")
+            raw = skills_list()
+
+        result = json.loads(raw)
+        alpha = next(skill for skill in result["skills"] if skill["name"] == "alpha")
+        assert alpha["usage"]["use_count"] == 1
+        assert isinstance(alpha["usage"]["last_used_at"], str)
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +316,12 @@ class TestSkillView:
         assert result["success"] is True
         assert result["name"] == "my-skill"
         assert "Step 1" in result["content"]
+        assert result["usage"]["use_count"] == 1
+        assert isinstance(result["usage"]["last_used_at"], str)
+
+        usage_path = tmp_path / ".hermes-skills.json"
+        usage_index = json.loads(usage_path.read_text(encoding="utf-8"))
+        assert usage_index["my-skill"]["use_count"] == 1
 
     def test_view_nonexistent_skill(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
@@ -319,10 +338,12 @@ class TestSkillView:
             refs_dir = skill_dir / "references"
             refs_dir.mkdir()
             (refs_dir / "api.md").write_text("# API Docs\nEndpoint info.")
+            skill_view("my-skill")
             raw = skill_view("my-skill", file_path="references/api.md")
         result = json.loads(raw)
         assert result["success"] is True
         assert "Endpoint info" in result["content"]
+        assert result["usage"]["use_count"] == 1
 
     def test_view_nonexistent_file(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
