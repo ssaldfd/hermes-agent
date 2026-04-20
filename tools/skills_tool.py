@@ -1105,6 +1105,10 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
                 ensure_ascii=False,
             )
 
+        skill_name = parsed_frontmatter.get(
+            "name", skill_md.stem if not skill_dir else skill_dir.name
+        )
+
         # If a specific file path is requested, read that instead
         if file_path and skill_dir:
             from tools.path_security import validate_within_dir, has_traversal_component
@@ -1191,6 +1195,7 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
                         "file": file_path,
                         "content": f"[Binary file: {target_file.name}, size: {target_file.stat().st_size} bytes]",
                         "is_binary": True,
+                        "usage": _get_skill_usage(skill_name),
                     },
                     ensure_ascii=False,
                 )
@@ -1202,6 +1207,7 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
                     "file": file_path,
                     "content": content,
                     "file_type": target_file.suffix,
+                    "usage": _get_skill_usage(skill_name),
                 },
                 ensure_ascii=False,
             )
@@ -1282,9 +1288,6 @@ def skill_view(name: str, file_path: str = None, task_id: str = None) -> str:
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
-        skill_name = frontmatter.get(
-            "name", skill_md.stem if not skill_dir else skill_dir.name
-        )
         legacy_env_vars, _ = _collect_prerequisite_values(frontmatter)
         required_env_vars = _get_required_environment_variables(
             frontmatter, legacy_env_vars
