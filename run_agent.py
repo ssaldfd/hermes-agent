@@ -4927,11 +4927,36 @@ class AIAgent:
     def _close_request_openai_client(self, client: Any, *, reason: str) -> None:
         self._close_openai_client(client, reason=reason, shared=False)
 
+    def _prefer_codex_create_stream_primary(self) -> bool:
+        """Use Responses create(stream=True) directly for known Codex backends.
+
+        chatgpt.com/backend-api/codex has been observed to behave more
+        reliably with ``responses.create(stream=True)`` than with the SDK's
+        ``responses.stream(...)`` context manager, while still emitting the
+        same event stream shape we already know how to parse.
+        """
+        if self.api_mode != "codex_responses":
+            return False
+        if self.provider == "openai-codex":
+            return True
+        base_url = (self.base_url or "").lower()
+        return "chatgpt.com/backend-api/codex" in base_url
+
     def _run_codex_stream(self, api_kwargs: dict, client: Any = None, on_first_delta: callable = None):
         """Execute one streaming Responses API request and return the final response."""
         import httpx as _httpx
 
         active_client = client or self._ensure_primary_openai_client(reason="codex_stream_direct")
+        if self._prefer_codex_create_stream_primary():
+            logger.debug(
+                "Codex backend detected; using Responses create(stream=True) as the primary stream path. %s",
+                self._client_log_context(),
+            )
+            return self._run_codex_create_stream_fallback(
+                api_kwargs,
+                client=active_client,
+                on_first_delta=on_first_delta,
+            )
         max_stream_retries = 1
         has_tool_calls = False
         first_delta_fired = False
@@ -5030,7 +5055,11 @@ class AIAgent:
                     self._client_log_context(),
                     exc,
                 )
-                return self._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+                return self._run_codex_create_stream_fallback(
+                    api_kwargs,
+                    client=active_client,
+                    on_first_delta=on_first_delta,
+                )
             except RuntimeError as exc:
                 err_text = str(exc)
                 missing_completed = "response.completed" in err_text
@@ -5047,10 +5076,19 @@ class AIAgent:
                         "Responses stream did not emit response.completed; falling back to create(stream=True). %s",
                         self._client_log_context(),
                     )
-                    return self._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+                    return self._run_codex_create_stream_fallback(
+                        api_kwargs,
+                        client=active_client,
+                        on_first_delta=on_first_delta,
+                    )
                 raise
 
-    def _run_codex_create_stream_fallback(self, api_kwargs: dict, client: Any = None):
+    def _run_codex_create_stream_fallback(
+        self,
+        api_kwargs: dict,
+        client: Any = None,
+        on_first_delta: callable = None,
+    ):
         """Fallback path for stream completion edge cases on Codex-style Responses backends."""
         active_client = client or self._ensure_primary_openai_client(reason="codex_create_stream_fallback")
         fallback_kwargs = dict(api_kwargs)
@@ -5067,9 +5105,13 @@ class AIAgent:
         terminal_response = None
         collected_output_items: list = []
         collected_text_deltas: list = []
+        has_tool_calls = False
+        first_delta_fired = False
         try:
             for event in stream_or_response:
                 self._touch_activity("receiving stream response")
+                if self._interrupt_requested:
+                    break
                 event_type = getattr(event, "type", None)
                 if not event_type and isinstance(event, dict):
                     event_type = event.get("type")
@@ -5087,6 +5129,23 @@ class AIAgent:
                         delta = event.get("delta", "")
                     if delta:
                         collected_text_deltas.append(delta)
+                    if delta and not has_tool_calls:
+                        if not first_delta_fired:
+                            first_delta_fired = True
+                            if on_first_delta:
+                                try:
+                                    on_first_delta()
+                                except Exception:
+                                    pass
+                        self._fire_stream_delta(delta)
+                elif event_type and "function_call" in event_type:
+                    has_tool_calls = True
+                elif event_type and "reasoning" in event_type and "delta" in event_type:
+                    reasoning_text = getattr(event, "delta", "")
+                    if not reasoning_text and isinstance(event, dict):
+                        reasoning_text = event.get("delta", "")
+                    if reasoning_text:
+                        self._fire_reasoning_delta(reasoning_text)
 
                 if event_type not in {"response.completed", "response.incomplete", "response.failed"}:
                     continue
@@ -5104,7 +5163,7 @@ class AIAgent:
                                 "Codex fallback stream: backfilled %d output items",
                                 len(collected_output_items),
                             )
-                        elif collected_text_deltas:
+                        elif collected_text_deltas and not has_tool_calls:
                             assembled = "".join(collected_text_deltas)
                             terminal_response.output = [SimpleNamespace(
                                 type="message", role="assistant",

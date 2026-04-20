@@ -169,6 +169,8 @@ class TestStreamingAccumulator:
         mock_create.return_value = mock_client
 
         agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
             model="test/model",
             quiet_mode=True,
             skip_context_files=True,
@@ -892,7 +894,54 @@ class TestCodexStreamCallbacks:
             response = agent._run_codex_stream({}, client=mock_client)
 
         assert response is fallback_response
-        mock_fallback.assert_called_once_with({}, client=mock_client)
+        mock_fallback.assert_called_once_with({}, client=mock_client, on_first_delta=None)
+
+    def test_codex_create_stream_fallback_text_delta_fires_callback(self):
+        from run_agent import AIAgent
+
+        deltas = []
+        first_delta_calls = []
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://chatgpt.com/backend-api/codex",
+            model="gpt-5.4-mini",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=lambda t: deltas.append(t),
+        )
+        agent.api_mode = "codex_responses"
+        agent.provider = "openai-codex"
+
+        events = [
+            SimpleNamespace(type="response.output_text.delta", delta="Hello"),
+            SimpleNamespace(type="response.output_text.delta", delta=" world"),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(output=[]),
+            ),
+        ]
+
+        class _FakeCreateStream:
+            def __iter__(self_inner):
+                return iter(events)
+
+            def close(self_inner):
+                return None
+
+        mock_client = MagicMock()
+        mock_client.responses.create.return_value = _FakeCreateStream()
+
+        response = agent._run_codex_create_stream_fallback(
+            {"model": "gpt-5.4-mini", "instructions": "hi", "input": []},
+            client=mock_client,
+            on_first_delta=lambda: first_delta_calls.append("fired"),
+        )
+
+        assert deltas == ["Hello", " world"]
+        assert first_delta_calls == ["fired"]
+        assert response.output[0].content[0].text == "Hello world"
 
     def test_codex_create_stream_fallback_refreshes_activity_on_every_event(self):
         from run_agent import AIAgent

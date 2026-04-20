@@ -399,7 +399,7 @@ def test_build_api_kwargs_copilot_responses_omits_reasoning_for_non_reasoning_mo
 
 
 def test_run_codex_stream_retries_when_completed_event_missing(monkeypatch):
-    agent = _build_agent(monkeypatch)
+    agent = _build_copilot_agent(monkeypatch)
     calls = {"stream": 0}
 
     def _fake_stream(**kwargs):
@@ -423,7 +423,7 @@ def test_run_codex_stream_retries_when_completed_event_missing(monkeypatch):
 
 
 def test_run_codex_stream_falls_back_to_create_after_stream_completion_error(monkeypatch):
-    agent = _build_agent(monkeypatch)
+    agent = _build_copilot_agent(monkeypatch)
     calls = {"stream": 0, "create": 0}
 
     def _fake_stream(**kwargs):
@@ -450,7 +450,7 @@ def test_run_codex_stream_falls_back_to_create_after_stream_completion_error(mon
 
 
 def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
-    agent = _build_agent(monkeypatch)
+    agent = _build_copilot_agent(monkeypatch)
     calls = {"stream": 0, "create": 0}
     create_stream = _FakeCreateStream(
         [
@@ -483,6 +483,35 @@ def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     assert calls["create"] == 1
     assert create_stream.closed is True
     assert response.output[0].content[0].text == "streamed create ok"
+
+
+def test_run_codex_stream_prefers_create_stream_for_openai_codex(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    calls = {"stream": 0, "create_fallback": 0}
+    fallback_response = _codex_message_response("primary create ok")
+
+    def _fake_stream(**kwargs):
+        calls["stream"] += 1
+        return _FakeResponsesStream(final_response=_codex_message_response("stream path"))
+
+    agent.client = SimpleNamespace(
+        responses=SimpleNamespace(
+            stream=_fake_stream,
+            create=lambda **kwargs: _codex_message_response("unused"),
+        )
+    )
+
+    def _wrapped_fallback(*args, **kwargs):
+        calls["create_fallback"] += 1
+        return fallback_response
+
+    monkeypatch.setattr(agent, "_run_codex_create_stream_fallback", _wrapped_fallback)
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+
+    assert calls["stream"] == 0
+    assert calls["create_fallback"] == 1
+    assert response is fallback_response
 
 
 def test_run_conversation_codex_plain_text(monkeypatch):
